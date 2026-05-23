@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+    <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>DDLO Fuse Monitor Dashboard</title>
+    <link rel="icon" href="icon.png" type="image/png">
+    <link rel="apple-touch-icon" href="icon.png">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    }
+                }
+            }
+        }
+    </script>
+
+    <script>
+        (function () {
+            const blockedDevtoolKeys = new Set(['F12']);
+            document.addEventListener('contextmenu', e => e.preventDefault());
+            document.addEventListener('selectstart', e => e.preventDefault());
+            document.addEventListener('dragstart', e => e.preventDefault());
+            document.addEventListener('keydown', function (event) {
+                const key = event.key.toLowerCase();
+                const isDevtoolsCombo = blockedDevtoolKeys.has(event.key) ||
+                    (event.ctrlKey && event.shiftKey && (key === 'i' || key === 'j' || key === 'c')) ||
+                    (event.ctrlKey && key === 'u');
+                if (isDevtoolsCombo) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                }
+            });
+
+            function ensureShield() {
+                if (document.getElementById('sourceProtectionShield')) return;
+                const shield = document.createElement('div');
+                shield.id = 'sourceProtectionShield';
+                shield.className = 'fixed inset-0 z-[99999] bg-slate-950/90 backdrop-blur-md flex items-center justify-center';
+                shield.innerHTML = '<div class="bg-white dark:bg-slate-900 border border-red-500/30 text-slate-900 dark:text-white p-6 rounded-xl text-center max-w-sm shadow-2xl"><i class="fas fa-shield-alt text-red-500 text-3xl mb-3 animate-pulse"></i><br><strong>Protected View</strong><div class="text-xs text-slate-500 dark:text-slate-400 mt-2">Developer tools are blocked on this page.</div></div>';
+                document.body.appendChild(shield);
+            }
+
+            function removeShield() {
+                const shield = document.getElementById('sourceProtectionShield');
+                if (shield) shield.remove();
+            }
+
+            let wasOpen = false;
+            const threshold = 160;
+            setInterval(function () {
+                const isOpen = (window.outerWidth - window.innerWidth > threshold) || (window.outerHeight - window.innerHeight > threshold);
+                if (isOpen && !wasOpen) {
+                    wasOpen = true;
+                    if (document.body) { document.body.classList.add('devtools-locked'); ensureShield(); }
+                }
+                if (!isOpen && wasOpen) {
+                    wasOpen = false;
+                    if (document.body) { document.body.classList.remove('devtools-locked'); removeShield(); }
+                }
+            }, 1000);
+        })();
+    </script>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+        import { getDatabase, ref, onValue, push, get, set } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js";
+        import { getAuth, signInWithEmailAndPassword } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyAglgGeH9Z5-dl8vmbPGU9BgWMKQB5EX5c",
+            authDomain: "ddlo-esp32.firebaseapp.com",
+            databaseURL: "https://ddlo-esp32-default-rtdb.asia-southeast1.firebasedatabase.app/",
+            projectId: "ddlo-esp32",
+            storageBucket: "ddlo-esp32.appspot.com",
+            messagingSenderId: "1054215270479",
+            appId: "1:1054215270479:web:xxxxxx"
+        };
+
+        const USER_EMAIL = "ddlo@gmail.com";
+        const USER_PASSWORD = "12345678";
+
+        const app = initializeApp(firebaseConfig);
+        const database = getDatabase(app);
+        const auth = getAuth(app);
+
+        // DOM elements
+        const connectionStatus = document.getElementById('connectionStatus');
+        const systemStatusDiv = document.getElementById('systemStatus');
+        const statusBadge = document.getElementById('statusBadge');
+        const angleDiffSpan = document.getElementById('angleDiff');
+        const angleDiffProgress = document.getElementById('angleDiffProgress');
+        const currentAngleSpan = document.getElementById('currentAngle');
+        const normalAngleSpan = document.getElementById('normalAngle');
+        const tensionIcon = document.getElementById('tensionIcon');
+        const tensionText = document.getElementById('tensionText');
+        const supplyIcon = document.getElementById('supplyIcon');
+        const supplyText = document.getElementById('supplyText');
+        const lastUpdateSpan = document.getElementById('lastUpdate');
+        const timestampSpan = document.getElementById('timestamp');
+        const currentTempSpan = document.getElementById('currentTemp');
+        const exportStatusText = document.getElementById('exportStatusText');
+
+        let angleHistory = [];
+        let timeLabels = [];
+        let angleChart = null;
+        let statusChangeHistory = [];
+        let tempHistory = [];
+        let tempLabels = [];
+        let tempChart = null;
+        let previousStatus = null;
+        const MAX_HISTORY_ROWS = 5000;
+        const LIVE_STATUS_PATH = '/DDLO';
+        const STATUS_HISTORY_PATH = '/DDLOStatusHistory';
+        const CURRENT_TEMP_PATH = '/DDLOCurrentTemperature';
+
+        function getFormattedTime() {
+            return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        }
+
+        // Fix push limit function mutation tracking
+        function pushWithLimit(list, row, maxRows) {
+            list.push(row);
+            if (list.length > maxRows) list.shift();
+        }
+
+        function normalizeHistory(snapshotValue) {
+            if (!snapshotValue || typeof snapshotValue !== 'object') return [];
+            return Object.keys(snapshotValue).map((key) => {
+                const row = snapshotValue[key] || {};
+                return {
+                    id: key,
+                    ...row,
+                    temperature: row.temperature !== undefined ? row.temperature : row.currentTemperature
+                };
+            }).sort((a, b) => (a.changedAtEpoch || 0) - (b.changedAtEpoch || 0));
+        }
+
+        async function loadStatusChangeHistoryFromFirebase() {
+            try {
+                const historyRef = ref(database, STATUS_HISTORY_PATH);
+                const snapshot = await get(historyRef);
+                statusChangeHistory = snapshot.exists() ? normalizeHistory(snapshot.val()).slice(-MAX_HISTORY_ROWS) : [];
+
+                if (statusChangeHistory.length) {
+                    previousStatus = statusChangeHistory[statusChangeHistory.length - 1].toStatus || null;
+                }
+                exportStatusText.innerText = statusChangeHistory.length ? `Loaded ${statusChangeHistory.length} logs` : 'No history found';
+            } catch (error) {
+                console.error('History load error:', error);
+                exportStatusText.innerText = 'Sync failed';
+            }
+        }
+
+        function recordStatusTransition(status, angleDiff, currentAngle, normalAngle, tension, supply, temperature) {
+            const now = new Date();
+            if (previousStatus === null) { previousStatus = status; return; }
+            if (previousStatus === status) return;
+
+            const transitionRow = {
+                fromStatus: previousStatus,
+                toStatus: status,
+                changedAtISO: now.toISOString(),
+                changedAtLocal: now.toLocaleString(),
+                changedAtEpoch: now.getTime(),
+                angleDifference: Number(angleDiff),
+                currentAngle: Number(currentAngle),
+                normalAngle: Number(normalAngle),
+                tensionSensor: tension,
+                supplyStatus: supply,
+                temperature: temperature !== undefined && temperature !== null ? Number(temperature) : null
+            };
+
+            previousStatus = status;
+            pushWithLimit(statusChangeHistory, transitionRow, MAX_HISTORY_ROWS);
+            exportStatusText.innerText = `Logged ${statusChangeHistory.length} status changes`;
+
+            push(ref(database, STATUS_HISTORY_PATH), transitionRow).catch(err => console.error(err));
+        }
+
+        async function downloadExcel() {
+            await loadStatusChangeHistoryFromFirebase();
+            const startVal = document.getElementById('startDate')?.value || '';
+            const endVal = document.getElementById('endDate')?.value || '';
+
+            let startEpoch = startVal ? new Date(startVal).getTime() : null;
+            let endEpoch = endVal ? new Date(endVal).getTime() + 999 : null;
+
+            let filtered = statusChangeHistory.filter(r => {
+                const t = r.changedAtEpoch || (new Date(r.changedAtISO)).getTime();
+                if (startEpoch !== null && t < startEpoch) return false;
+                if (endEpoch !== null && t > endEpoch) return false;
+                return true;
+            });
+
+            if (!filtered.length) {
+                exportStatusText.innerText = 'No data found for this range';
+                return;
+            }
+
+            const workbook = XLSX.utils.book_new();
+            const exportRows = filtered.map((row) => {
+                const temperature = row.temperature !== undefined ? row.temperature : row.currentTemperature;
+                const { id, changedAtEpoch, changedAtISO, angleDifference, currentAngle, normalAngle, tensionSensor, supplyStatus, ...rest } = row;
+                return {
+                    ...rest,
+                    temperature: temperature !== undefined ? temperature : null
+                };
+            });
+            const sheet = XLSX.utils.json_to_sheet(exportRows);
+            XLSX.utils.book_append_sheet(workbook, sheet, 'Telemetry_Logs');
+            XLSX.writeFile(workbook, `fuse_telemetry_${new Date().toISOString().slice(0,10)}.xlsx`);
+        }
+
+        function updateDashboard(data) {
+            if (!data) return;
+
+            const status = data.status || "UNKNOWN";
+            const angleDiff = data.angleDifference !== undefined ? parseFloat(data.angleDifference).toFixed(2) : "0.00";
+            const currentAngle = data.currentAngle !== undefined ? parseFloat(data.currentAngle).toFixed(2) : "0.00";
+            const normalAngle = data.normalAngle !== undefined ? parseFloat(data.normalAngle).toFixed(2) : "0.00";
+            const tension = data.tensionSensor;
+            const supply = data.supplyStatus;
+            const temperature = data.temperature !== undefined ? parseFloat(data.temperature).toFixed(2) : null;
+
+            recordStatusTransition(status, angleDiff, currentAngle, normalAngle, tension, supply, temperature);
+
+            if (temperature !== null) {
+                const currentTempValue = Number(temperature);
+                set(ref(database, CURRENT_TEMP_PATH), {
+                    temperature: currentTempValue,
+                    updatedAtISO: new Date().toISOString(),
+                    updatedAtLocal: new Date().toLocaleString()
+                }).catch((error) => console.error('Failed to store current temperature:', error));
+            }
+
+            let cardClasses = "", textClass = "", statusIcon = "";
+            
+            if (status === "DDLO NORMAL") {
+                cardClasses = "bg-emerald-50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/50 text-emerald-800 dark:text-emerald-400";
+                textClass = "text-emerald-600 dark:text-emerald-400";
+                statusIcon = "<i class='fas fa-check-circle text-2xl'></i>";
+            } else if (status === "DDLO OPERATED") {
+                cardClasses = "bg-rose-50 dark:bg-rose-950/20 border-rose-200 dark:border-rose-800/50 text-rose-800 dark:text-rose-400";
+                textClass = "text-rose-600 dark:text-rose-400";
+                statusIcon = "<i class='fas fa-exclamation-triangle text-2xl animate-pulse'></i>";
+            } else if (status === "DDLO STUCK") {
+                cardClasses = "bg-amber-50 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/50 text-amber-800 dark:text-amber-400";
+                textClass = "text-amber-600 dark:text-amber-400";
+                statusIcon = "<i class='fas fa-hand-paper text-2xl'></i>";
+            } else {
+                cardClasses = "bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300";
+                statusIcon = "<i class='fas fa-microchip text-2xl'></i>";
+            }
+
+            systemStatusDiv.className = `p-6 rounded-xl border transition-all duration-300 flex flex-wrap items-center justify-between gap-4 ${cardClasses}`;
+            document.getElementById('statusIconContainer').innerHTML = statusIcon;
+            statusBadge.innerText = status;
+
+            angleDiffSpan.innerText = angleDiff;
+            let percent = Math.min(100, (parseFloat(angleDiff) / 40) * 100);
+            angleDiffProgress.style.width = percent + "%";
+            
+            angleDiffProgress.className = "h-full rounded-full transition-all duration-300";
+            if (parseFloat(angleDiff) >= 30) {
+                angleDiffProgress.classList.add("bg-rose-500");
+            } else if (parseFloat(angleDiff) >= 20) {
+                angleDiffProgress.classList.add("bg-amber-500");
+            } else {
+                angleDiffProgress.classList.add("bg-blue-500");
+            }
+
+            currentAngleSpan.innerText = currentAngle;
+            normalAngleSpan.innerText = normalAngle;
+
+            if (tension === 0) {
+                tensionIcon.className = "fas fa-circle text-rose-500";
+                tensionText.innerHTML = "PIN DETECTED <span class='block text-[11px] text-slate-400 dark:text-slate-500 font-normal mt-0.5'>(Object Present)</span>";
+            } else {
+                tensionIcon.className = "fas fa-circle text-emerald-500";
+                tensionText.innerHTML = "PIN RELEASED <span class='block text-[11px] text-slate-400 dark:text-slate-500 font-normal mt-0.5'>(No Object)</span>";
+            }
+
+            if (supply === 1) {
+                supplyIcon.className = "fas fa-bolt text-amber-500";
+                supplyText.innerHTML = "POWER AVAILABLE <span class='block text-[11px] text-slate-400 dark:text-slate-500 font-normal mt-0.5'>(Normal Line)</span>";
+            } else {
+                supplyIcon.className = "fas fa-plug text-slate-400";
+                supplyText.innerHTML = "NO SUPPLY <span class='block text-[11px] text-rose-500 font-normal mt-0.5'>(Line Drop)</span>";
+            }
+
+            const nowStr = getFormattedTime();
+            timestampSpan.innerText = nowStr;
+            lastUpdateSpan.innerText = `Last update: ${nowStr}`;
+
+            const angleNum = parseFloat(angleDiff);
+            angleHistory.push(angleNum);
+            timeLabels.push(nowStr);
+            if (angleHistory.length > 20) { angleHistory.shift(); timeLabels.shift(); }
+
+            if (angleChart) {
+                angleChart.data.datasets[0].data = [...angleHistory];
+                angleChart.data.labels = [...timeLabels];
+                angleChart.update();
+            }
+
+            const tempVal = data.temperature !== undefined ? parseFloat(data.temperature) : null;
+            if (tempVal !== null && !Number.isNaN(tempVal)) {
+                if (currentTempSpan) currentTempSpan.innerText = tempVal.toFixed(2) + ' °C';
+                tempHistory.push(tempVal);
+                tempLabels.push(nowStr);
+                if (tempHistory.length > 20) { tempHistory.shift(); tempLabels.shift(); }
+                if (tempChart) {
+                    tempChart.data.datasets[0].data = [...tempHistory];
+                    tempChart.data.labels = [...tempLabels];
+                    tempChart.update();
+                }
+            }
+        }
+
+        function getChartTheme() {
+            const isDark = document.documentElement.classList.contains('dark');
+            return {
+                grid: isDark ? 'rgba(51, 65, 85, 0.3)' : 'rgba(226, 232, 240, 0.8)',
+                text: isDark ? '#94a3b8' : '#64748b'
+            }
+        }
+
+        function initChart() {
+            const ctx = document.getElementById('angleChart').getContext('2d');
+            const theme = getChartTheme();
+            angleChart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: [],
+                    datasets: [{
+                        label: 'Angle Difference (°)',
+                        data: [],
+                        borderColor: '#f97316',
+                        backgroundColor: 'rgba(249,115,22,0.04)',
+                        borderWidth: 2.5,
+                        pointRadius: 2,
+                        tension: 0.2,
+                        fill: true
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: { legend: { display: false } },
+                    scales: {
+                        y: { grid: { color: theme.grid }, ticks: { color: theme.text } },
+                        x: { grid: { color: 'transparent' }, ticks: { color: theme.text } }
+                    }
+                }
+            });
+        }
+
+        function initTempChart() {
+            const canvas = document.getElementById('tempChart');
+            if (!canvas) return;
+            const theme = getChartTheme();
+            tempChart = new Chart(canvas.getContext('2d'), {
+                type: 'line',
+                data: {
+                    labels: [],
+                    datasets: [{
+                        label: 'Temperature (°C)',
+                        data: [],
+                        borderColor: '#06b6d4',
+                        backgroundColor: 'rgba(6,182,212,0.04)',
+                        borderWidth: 2,
+                        pointRadius: 2,
+                        tension: 0.2,
+                        fill: true
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: { legend: { display: false } },
+                    scales: {
+                        y: { grid: { color: theme.grid }, ticks: { color: theme.text } },
+                        x: { grid: { color: 'transparent' }, ticks: { color: theme.text } }
+                    }
+                }
+            });
+        }
+
+        function startRealtimeListener() {
+            const dbRef = ref(database, LIVE_STATUS_PATH);
+            signInWithEmailAndPassword(auth, USER_EMAIL, USER_PASSWORD)
+                .then(async () => {
+                    connectionStatus.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>LIVE';
+                    connectionStatus.className = "flex items-center gap-2 px-3 py-1 text-xs font-medium text-emerald-600 border border-emerald-500/20 bg-emerald-500/10 rounded-full shadow-sm";
+                    await loadStatusChangeHistoryFromFirebase();
+                    onValue(dbRef, snapshot => snapshot.val() && updateDashboard(snapshot.val()));
+                })
+                .catch(() => {
+                    connectionStatus.innerHTML = 'AUTH ERROR';
+                    connectionStatus.className = "flex items-center gap-2 px-3 py-1 text-xs font-medium text-rose-600 border border-rose-500/20 bg-rose-500/10 rounded-full shadow-sm";
+                });
+        }
+
+        window.addEventListener('DOMContentLoaded', () => {
+            initChart();
+            initTempChart();
+            startRealtimeListener();
+
+            document.getElementById('exportExcelBtn')?.addEventListener('click', downloadExcel);
+            document.getElementById('exportRangeBtn')?.addEventListener('click', downloadExcel);
+
+            const themeToggle = document.getElementById('themeToggle');
+            const themeIcon = document.getElementById('themeIcon');
+            const themeLabel = document.getElementById('themeLabel');
+
+            function applyTheme(theme) {
+                if (theme === 'dark') {
+                    document.documentElement.classList.add('dark');
+                    themeIcon.className = 'fas fa-sun text-amber-400';
+                    themeLabel.innerText = 'Light Mode';
+                } else {
+                    document.documentElement.classList.remove('dark');
+                    themeIcon.className = 'fas fa-moon text-indigo-500';
+                    themeLabel.innerText = 'Dark Mode';
+                }
+                
+                if(angleChart && tempChart) {
+                    const freshTheme = getChartTheme();
+                    [angleChart, tempChart].forEach(c => {
+                        c.options.scales.y.grid.color = freshTheme.grid;
+                        c.options.scales.y.ticks.color = freshTheme.text;
+                        c.options.scales.x.ticks.color = freshTheme.text;
+                        c.update();
+                    });
+                }
+            }
+
+            const savedTheme = localStorage.getItem('ddlo_theme') || 'light';
+            applyTheme(savedTheme);
+
+            themeToggle.addEventListener('click', () => {
+                const target = document.documentElement.classList.contains('dark') ? 'light' : 'dark';
+                localStorage.setItem('ddlo_theme', target);
+                applyTheme(target);
+            });
+        });
+    </script>
+
+    <style>
+        body {
+            background-color: #f8fafc;
+            color: #0f172a;
+            transition: background-color 0.3s ease, color 0.3s ease;
+        }
+        
+        html.dark body {
+            background-color: #0b1329;
+            color: #f3f4f6;
+        }
+
+        .cyber-card {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            transition: all 0.25s ease;
+        }
+
+        html.dark .cyber-card {
+            background: rgba(20, 30, 54, 0.6);
+            border: 1px solid rgba(255, 255, 255, 0.05);
+            backdrop-filter: blur(10px);
+        }
+
+        .cyber-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 10px 20px -5px rgba(0,0,0,0.04);
+        }
+
+        html.dark .cyber-card:hover {
+            box-shadow: 0 12px 25px -10px rgba(0, 0, 0, 0.5);
+            border-color: rgba(255, 255, 255, 0.1);
+        }
+
+        .devtools-locked {
+            filter: blur(8px);
+            pointer-events: none;
+        }
+
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 99px; }
+        html.dark ::-webkit-scrollbar-thumb { background: #1e293b; }
+    </style>
+</head>
+
+<body class="p-4 md:p-8 select-none font-sans w-full min-h-screen">
+    <div class="w-full mx-auto space-y-6">
+        
+        <header class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-5">
+            <div class="flex items-center gap-3">
+                <div class="w-10 h-10 rounded-xl flex items-center justify-center text-white shadow-md">
+                    <img src="icon.png" alt="DDLO" class="w-10 h-10 object-contain" />
+                </div>
+                <div>
+                    <h1 class="font-bold text-xl text-slate-900 dark:text-white flex items-center gap-2">
+                        DDLO · Fuse Monitor
+                    </h1>
+                    <p class="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 mt-0.5">
+                        <i class="fas fa-microchip"></i> ESP32 · MPU6050 · Real-time
+                    </p>
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3 w-full lg:w-auto justify-between lg:justify-end">
+                <div class="flex items-center gap-2 text-xs bg-white dark:bg-slate-900 p-2 rounded-lg border border-slate-200 dark:border-slate-800 overflow-x-auto w-full sm:w-auto">
+                    <span class="text-slate-400 hidden sm:inline whitespace-nowrap">From:</span>
+                    <input id="startDate" type="datetime-local" class="bg-transparent text-slate-700 dark:text-slate-300 outline-none border-none min-w-[150px]" />
+                    <span class="text-slate-300 dark:text-slate-700">|</span>
+                    <span class="text-slate-400 hidden sm:inline whitespace-nowrap">To:</span>
+                    <input id="endDate" type="datetime-local" class="bg-transparent text-slate-700 dark:text-slate-300 outline-none border-none min-w-[150px]" />
+                    <button id="exportRangeBtn" class="hover:text-indigo-500 text-slate-500 dark:hover:text-indigo-400 transition ml-1 px-1" title="Export Selected Range">
+                        <i class="fas fa-file-export text-xs"></i>
+                    </button>
+                </div>
+
+                <div class="flex items-center gap-2 justify-end w-full sm:w-auto">
+                    <button id="exportExcelBtn" class="h-9 px-3 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 rounded-lg transition flex items-center gap-2 shadow-sm whitespace-nowrap">
+                        <i class="fas fa-file-excel"></i> Download All
+                    </button>
+                    <button id="themeToggle" class="h-9 px-3 flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 transition whitespace-nowrap">
+                        <i id="themeIcon" class="fas fa-moon"></i>
+                        <span id="themeLabel" class="text-xs font-medium text-slate-700 dark:text-slate-300 hidden sm:inline">Dark Mode</span>
+                    </button>
+                    <span id="connectionStatus" class="whitespace-nowrap">Initializing</span>
+                </div>
+            </div>
+        </header>
+
+        <section id="systemStatus" class="w-full p-6 rounded-xl border bg-slate-100/50 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800/80 transition-all duration-300">
+            <div class="flex items-center gap-4 w-full">
+                <div id="statusIconContainer" class="w-10 h-10 rounded-lg bg-slate-200 dark:bg-slate-800 flex items-center justify-center text-slate-500 dark:text-slate-400 flex-shrink-0">
+                    <i class="fas fa-circle-notch fa-spin"></i>
+                </div>
+                <div class="min-w-0 flex-1">
+                    <span class="text-[11px] font-semibold tracking-wider text-slate-400 dark:text-slate-500 uppercase block truncate">Current System State</span>
+                    <h2 id="statusBadge" class="text-xl md:text-2xl font-bold tracking-wide truncate">Connecting to stream...</h2>
+                </div>
+                <div class="ml-auto text-right hidden sm:block flex-shrink-0">
+                    <div class="text-xs font-semibold flex items-center gap-2 justify-end text-slate-700 dark:text-slate-300">
+                        <i class="far fa-clock text-slate-400"></i> <span id="timestamp">--:--:--</span>
+                    </div>
+                    <span id="lastUpdate" class="text-[11px] text-slate-400 dark:text-slate-500 block mt-0.5">waiting for data</span>
+                </div>
+            </div>
+        </section>
+
+        <main class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4 w-full">
+            
+            <div class="cyber-card rounded-xl p-5 flex flex-col justify-between min-h-[140px] w-full">
+                <div class="flex justify-between items-start">
+                    <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Angle Difference</span>
+                    <span class="text-orange-600 bg-orange-50 dark:bg-orange-950/30 px-2 py-0.5 rounded text-[10px] font-medium border border-orange-200 dark:border-orange-900/30">Limit 30°</span>
+                </div>
+                <div class="my-2 flex items-baseline">
+                    <span id="angleDiff" class="text-3xl font-bold tracking-tight text-slate-900 dark:text-white">0.00</span>
+                    <span class="text-xs text-slate-400 font-medium ml-1">°</span>
+                </div>
+                <div class="w-full bg-slate-200 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
+                    <div id="angleDiffProgress" class="h-full bg-blue-500 w-0 transition-all duration-300"></div>
+                </div>
+            </div>
+
+            <div class="cyber-card rounded-xl p-5 flex flex-col justify-between min-h-[140px] w-full">
+                <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Angle Tracking</span>
+                <div class="space-y-1.5 my-2 text-xs">
+                    <div class="flex justify-between border-b border-slate-100 dark:border-slate-800/60 pb-1">
+                        <span class="text-slate-400">Current angle:</span>
+                        <span id="currentAngle" class="font-bold text-slate-800 dark:text-slate-200">0.00°</span>
+                    </div>
+                    <div class="flex justify-between">
+                        <span class="text-slate-400">Normal angle:</span>
+                        <span id="normalAngle" class="font-bold text-slate-500">0.00°</span>
+                    </div>
+                </div>
+                <div class="text-[10px] text-slate-400 dark:text-slate-500">
+                    <i class="fas fa-sync-alt mr-1"></i>Calibrated at startup
+                </div>
+            </div>
+
+            <div class="cyber-card rounded-xl p-5 flex flex-col justify-between min-h-[140px] w-full">
+                <div class="flex justify-between items-start">
+                    <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Temperature</span>
+                    <i class="fas fa-thermometer-half text-sky-500 text-sm"></i>
+                </div>
+                <div class="my-1">
+                    <span id="currentTemp" class="text-3xl font-bold tracking-tight text-sky-600 dark:text-sky-400">-- °C</span>
+                </div>
+                <span class="text-[10px] text-slate-400 dark:text-slate-500">Internal onboard sensor</span>
+            </div>
+
+            <div class="cyber-card rounded-xl p-5 flex flex-col justify-between min-h-[140px] w-full">
+                <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Proximity / Tension</span>
+                <div class="flex items-center gap-2.5 my-1 min-w-0">
+                    <i id="tensionIcon" class="fas fa-circle text-slate-300 text-xl flex-shrink-0"></i>
+                    <span id="tensionText" class="text-xs font-bold text-slate-700 dark:text-slate-300 leading-tight truncate">Loading</span>
+                </div>
+                <span class="text-[10px] text-slate-400 dark:text-slate-500">E18-D80NK sensor</span>
+            </div>
+
+            <div class="cyber-card rounded-xl p-5 flex flex-col justify-between min-h-[140px] w-full sm:col-span-2 md:col-span-1">
+                <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Power Supply</span>
+                <div class="flex items-center gap-2.5 my-1 min-w-0">
+                    <i id="supplyIcon" class="fas fa-bolt text-slate-300 text-xl flex-shrink-0"></i>
+                    <span id="supplyText" class="text-xs font-bold text-slate-700 dark:text-slate-300 leading-tight truncate">Loading</span>
+                </div>
+                <span class="text-[10px] text-slate-400 dark:text-slate-500">Main line detector</span>
+            </div>
+        </main>
+
+        <section class="grid grid-cols-1 lg:grid-cols-2 gap-5 w-full">
+            <div class="cyber-card rounded-xl p-5 w-full">
+                <div class="mb-3">
+                    <h3 class="text-sm font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
+                        <span class="w-2 h-2 rounded-full bg-orange-500"></span> Angle Difference Trend
+                    </h3>
+                    <p class="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">Last 20 readings — deviation from normal position</p>
+                </div>
+                <div class="h-64 sm:h-72 lg:h-80 w-full relative">
+                    <canvas id="angleChart"></canvas>
+                </div>
+            </div>
+
+            <div class="cyber-card rounded-xl p-5 w-full">
+                <div class="mb-3">
+                    <h3 class="text-sm font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
+                        <span class="w-2 h-2 rounded-full bg-cyan-500"></span> Temperature Trend
+                    </h3>
+                    <p class="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">Last 20 readings — temperature over time</p>
+                </div>
+                <div class="h-64 sm:h-72 lg:h-80 w-full relative">
+                    <canvas id="tempChart"></canvas>
+                </div>
+            </div>
+        </section>
+
+        <footer class="cyber-card rounded-xl p-5 text-xs text-slate-500 dark:text-slate-400 space-y-4 w-full">
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4 w-full">
+                <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/40 border border-slate-200/60 dark:border-slate-800/50">
+                    <span class="font-bold text-blue-600 dark:text-blue-400 block mb-1">■ DDLO NORMAL:</span>
+                    No object detected & angle difference &lt; 30° — system healthy.
+                </div>
+                <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/40 border border-slate-200/60 dark:border-slate-800/50">
+                    <span class="font-bold text-rose-500 block mb-1">■ DDLO OPERATED:</span>
+                    Object detected (pin released) AND angle difference ≥ 30° — fuse dropped.
+                </div>
+                <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/40 border border-slate-200/60 dark:border-slate-800/50">
+                    <span class="font-bold text-amber-500 block mb-1">■ DDLO STUCK:</span>
+                    Object detected BUT angle normal — mechanical issue.
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between border-t border-slate-200 dark:border-slate-800/60 pt-3 text-[11px] text-slate-400 gap-2 w-full">
+                <span class="flex items-center gap-1.5"><i class="fab fa-firebase text-amber-500"></i> Firebase RTDB | Path: /DDLO</span>
+                <span id="exportStatusText" class="text-slate-500 font-medium">Export previous data</span>
+                <span class="flex items-center gap-1.5"><i class="fas fa-sync-alt"></i> Live streaming every ~3 sec from ESP32</span>
+            </div>
+        </footer>
+    </div>
+</body>
+
+</html>
